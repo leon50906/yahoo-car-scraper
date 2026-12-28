@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 from flask import Flask, jsonify, render_template_string, request
 from flask_httpauth import HTTPBasicAuth
 
-VERSION = "v30.1"
+VERSION = "v30.2"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("yahoo-car")
@@ -100,10 +100,14 @@ HTML_TEMPLATE = r"""
                 <select id="snapSelect" class="form-select form-select-sm" style="max-width: 480px;"></select>
                 <button id="btnLoad" class="btn btn-sm btn-outline-primary">📂 載入</button>
                 <button id="btnSave" class="btn btn-sm btn-outline-primary" disabled>💾 存成快照</button>
-                <div class="form-check mb-0"><input class="form-check-input" type="checkbox" id="chkForce"><label class="form-check-label" for="chkForce">強制重新抓取所選範圍</label></div>
+                <select id="fetchMode" class="form-select form-select-sm" style="width: auto;">
+                    <option value="incremental" selected>模式：補抓新車（往年跳過，今年起只掃新上市）</option>
+                    <option value="cache">模式：純快取（已掃過的品牌年份不連線）</option>
+                    <option value="force">模式：全部重抓（更新舊車售價／規格）</option>
+                </select>
                 <div class="form-check mb-0"><input class="form-check-input" type="checkbox" id="chkAutoSave" checked><label class="form-check-label" for="chkAutoSave">抓完自動存成新快照</label></div>
             </div>
-            <div id="cacheInfo" class="small text-muted mt-1">選擇快照後，已掃描過的品牌＋年份直接讀快取，只會去抓沒有的部分。</div>
+            <div id="cacheInfo" class="small text-muted mt-1">「補抓新車」會直接跳過已掃過的往年資料，今年起保留舊車並只抓新上市車款；要更新舊車售價請選「全部重抓」。</div>
         </div>
 
         <div class="progress mt-3" style="display:none; height: 25px;">
@@ -130,6 +134,7 @@ HTML_TEMPLATE = r"""
 <script src="https://cdn.datatables.net/1.11.5/js/dataTables.bootstrap5.min.js"></script>
 <script>
     const YAHOO_ORIGIN = 'https://autos.yahoo.com.tw/';
+    const CURRENT_YEAR = {{ current_year }};
     const CONCURRENCY = 3;
     let table;
     let seenTrims = new Set();
@@ -137,10 +142,11 @@ HTML_TEMPLATE = r"""
     let running = false;
     // 快取狀態
     let baseId = null;                 // 目前作為基底的快照 id（存檔時會以它為基礎合併成新快照）
+    let coveredSet = new Set();        // 基底快照已記錄的 "品牌|年份"
     let pending = new Set();           // 本次要抓、尚未完整成功的 "品牌|年份"
     let unsavedRows = [];              // 新抓到、尚未存進快照的列
     let unsavedCombos = new Set();     // 已完整成功、尚未存進快照的 "品牌|年份"
-    let lastForce = false;
+    let lastMode = 'incremental';
 
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -208,15 +214,17 @@ HTML_TEMPLATE = r"""
     // 把「新抓到的列＋已完整成功的品牌年份」存成新快照（基底快照不會被改動）
     async function saveSnapshot() {
         if (unsavedRows.length === 0 && unsavedCombos.size === 0) return false;
+        const noteMap = { incremental: '補抓新車', cache: '補抓', force: '強制重抓' };
         const body = {
             base: baseId,
             rows: unsavedRows,
             coverage: [...unsavedCombos].map(k => { const p = k.split('|'); return { brand: p[0], year: parseInt(p[1], 10) }; }),
             incomplete: pending.size > 0,
-            note: lastForce ? '強制重抓' : '補抓'
+            note: noteMap[lastMode] || '補抓'
         };
         try {
             const res = await $.ajax({ url: '/api/snapshots', method: 'POST', contentType: 'application/json', data: JSON.stringify(body), dataType: 'json' });
+            unsavedCombos.forEach(k => coveredSet.add(k));
             unsavedRows = [];
             unsavedCombos = new Set();
             baseId = res.id;
@@ -237,6 +245,8 @@ HTML_TEMPLATE = r"""
         const failDetails = [];
         pageJobs = pageJobs.slice();
         trimJobs = trimJobs.slice();
+        let skippedInRun = 0;
+        let fetchedInRun = 0;
 
         for (let i = 0; i < brandJobs.length; i++) {
             const job = brandJobs[i];
@@ -257,7 +267,12 @@ HTML_TEMPLATE = r"""
                 const d = await api('/api/model_trims', { slug: job.slug });
                 const list = d.trims || (d.urls || []).map(u => ({ url: u, slug: decodeURIComponent(u.split('/').pop()) }));
                 list.forEach(t => {
-                    if (!seenTrims.has(t.url)) { seenTrims.add(t.url); trimJobs.push({ slug: t.slug, url: t.url, brand: job.brand, year: job.year }); }
+                    if (seenTrims.has(t.url)) {
+                        skippedInRun++;
+                    } else {
+                        seenTrims.add(t.url);
+                        trimJobs.push({ slug: t.slug, url: t.url, brand: job.brand, year: job.year });
+                    }
                 });
             } catch (e) {
                 newFailed.pages.push(job);
@@ -268,28 +283,39 @@ HTML_TEMPLATE = r"""
             updateProgress(done, pageJobs.length);
         });
 
-        done = 0;
-        updateProgress(0, trimJobs.length);
-        await pool(trimJobs, async job => {
-            try {
-                const d = await api('/api/scrape_one', { slug: job.slug });
-                table.row.add(d).draw(false);
-                unsavedRows.push(d);
-            } catch (e) {
-                newFailed.trims.push(job);
-                failDetails.push(`車款 ${job.slug}：${errMsg(e)}`);
-            }
-            done++;
-            setStatus(`<span class="text-primary">抓取規格 ${done}/${trimJobs.length}...</span>`);
-            updateProgress(done, trimJobs.length);
-        });
+        if (trimJobs.length > 0) {
+            done = 0;
+            updateProgress(0, trimJobs.length);
+            await pool(trimJobs, async job => {
+                try {
+                    const d = await api('/api/scrape_one', { slug: job.slug });
+                    table.row.add(d).draw(false);
+                    unsavedRows.push(d);
+                    fetchedInRun++;
+                } catch (e) {
+                    newFailed.trims.push(job);
+                    failDetails.push(`車款 ${job.slug}：${errMsg(e)}`);
+                }
+                done++;
+                setStatus(`<span class="text-primary">抓取規格 ${done}/${trimJobs.length}...</span>`);
+                updateProgress(done, trimJobs.length);
+            });
+        } else {
+            updateProgress(1, 1);
+        }
 
         failed = newFailed;
         // 沒有任何失敗項目的「品牌|年份」才算完整掃描過（失敗的下次會自動補抓）
         const bad = new Set();
         failed.brands.forEach(j => j.years.forEach(y => bad.add(comboKey(j.slug, y))));
         failed.pages.concat(failed.trims).forEach(j => bad.add(comboKey(j.brand, j.year)));
-        [...pending].forEach(k => { if (!bad.has(k)) { pending.delete(k); unsavedCombos.add(k); } });
+        const completed = [...pending].filter(k => !bad.has(k));
+        completed.forEach(k => pending.delete(k));
+        const hasNewCoverage = completed.some(k => !coveredSet.has(k));
+        // 增量模式下若沒有抓到新車、且這些組合原本就都在快照裡，就不重複建立相同快照
+        if (unsavedRows.length > 0 || hasNewCoverage || lastMode === 'force') {
+            completed.forEach(k => unsavedCombos.add(k));
+        }
 
         running = false;
         let saveMsg = '';
@@ -311,7 +337,18 @@ HTML_TEMPLATE = r"""
             $('#btnRetry').show().prop('disabled', false);
         } else {
             $('#btnRetry').hide();
-            setStatus((rows > 0 ? '<span class="text-success"><strong>✨ 完成！</strong></span>' : '無符合車款。') + saveMsg);
+            if (lastMode === 'incremental') {
+                if (fetchedInRun > 0) {
+                    const skipNote = skippedInRun > 0 ? `（跳過 ${skippedInRun} 台快取舊車）` : '';
+                    setStatus(`<span class="text-success"><strong>✨ 完成！新增 ${fetchedInRun} 台新車${skipNote}</strong></span>${saveMsg}`);
+                } else if (rows > 0) {
+                    setStatus(`<span class="text-success"><strong>✨ 完成！沒有新車（沿用快取 ${rows} 台）</strong></span>${saveMsg}`);
+                } else {
+                    setStatus('無符合車款。' + saveMsg);
+                }
+            } else {
+                setStatus((rows > 0 ? '<span class="text-success"><strong>✨ 完成！</strong></span>' : '無符合車款。') + saveMsg);
+            }
         }
         $('#btnExport').prop('disabled', rows === 0);
         $('#btnLoad').prop('disabled', false);
@@ -363,7 +400,7 @@ HTML_TEMPLATE = r"""
             if (selectedBrands.length === 0 || selectedYears.length === 0) return;
             if (unsavedRows.length > 0 && !confirm('目前有尚未存檔的資料，繼續會捨棄這些資料。要繼續嗎？')) return;
 
-            const force = $('#chkForce').is(':checked');
+            const mode = $('#fetchMode').val() || 'incremental';
             const sid = $('#snapSelect').val() || '';
             table.clear().draw();
             seenTrims = new Set();
@@ -371,7 +408,8 @@ HTML_TEMPLATE = r"""
             pending = new Set();
             unsavedRows = [];
             unsavedCombos = new Set();
-            lastForce = force;
+            coveredSet = new Set();
+            lastMode = mode;
             baseId = sid || null;
             $('#btnRetry').hide();
             $('#failDetail').hide().empty();
@@ -389,27 +427,38 @@ HTML_TEMPLATE = r"""
                 }
             }
 
-            // 已掃描過的「品牌|年份」直接用快取；其餘（或強制重抓時全部）才去抓
-            const covered = new Set((snap.coverage || []).map(c => comboKey(c.brand, c.year)));
+            coveredSet = new Set((snap.coverage || []).map(c => comboKey(c.brand, c.year)));
             const hitKeys = new Set();
+            const reuseKeys = new Set();
             const need = {};
             let missCount = 0;
             selectedBrands.forEach(slug => selectedYears.forEach(y => {
                 const k = comboKey(slug, y);
-                if (!force && covered.has(k)) {
+                const isPastYear = parseInt(y, 10) < CURRENT_YEAR;
+                if ((mode === 'cache' || (mode === 'incremental' && isPastYear)) && coveredSet.has(k)) {
                     hitKeys.add(k);
+                    reuseKeys.add(k);
                 } else {
+                    if (mode === 'incremental') reuseKeys.add(k);
                     missCount++;
                     pending.add(k);
                     (need[slug] = need[slug] || []).push(y);
                 }
             }));
-            const cachedRows = (snap.rows || []).filter(r => hitKeys.has(comboKey(r.brand_slug, r.year)));
+            const cachedRows = (snap.rows || []).filter(r => reuseKeys.has(comboKey(r.brand_slug, r.year)));
             cachedRows.forEach(r => seenTrims.add(r.url));
             if (cachedRows.length > 0) table.rows.add(cachedRows).draw();
-            $('#cacheInfo').text(sid
-                ? `快取命中 ${hitKeys.size} 組（${cachedRows.length} 台），需抓取 ${missCount} 組${force ? '（強制重抓）' : ''}`
-                : `未使用快取，需抓取 ${missCount} 組`);
+
+            if (!sid) {
+                $('#cacheInfo').text(`未使用快取，需抓取 ${missCount} 組`);
+            } else if (mode === 'incremental') {
+                const skipText = hitKeys.size > 0 ? `跳過 ${hitKeys.size} 組往年快取，` : '';
+                $('#cacheInfo').text(`${skipText}載入 ${cachedRows.length} 台舊車，掃描 ${missCount} 組補抓新車`);
+            } else if (mode === 'force') {
+                $('#cacheInfo').text(`強制重抓 ${missCount} 組（將更新售價與規格）`);
+            } else {
+                $('#cacheInfo').text(`快取命中 ${hitKeys.size} 組（${cachedRows.length} 台），需抓取 ${missCount} 組`);
+            }
 
             if (missCount === 0) {
                 setStatus(cachedRows.length > 0 ? '<span class="text-success"><strong>✨ 全部來自快取，未連線 Yahoo</strong></span>' : '無符合車款。');
@@ -444,6 +493,7 @@ HTML_TEMPLATE = r"""
                 table.clear();
                 table.rows.add(snap.rows).draw();
                 seenTrims = new Set(snap.rows.map(r => r.url));
+                coveredSet = new Set((snap.coverage || []).map(c => comboKey(c.brand, c.year)));
                 failed = { brands: [], pages: [], trims: [] };
                 pending = new Set();
                 unsavedRows = [];
