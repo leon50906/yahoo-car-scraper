@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from datetime import datetime
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import cloudscraper
 import requests
@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 from flask import Flask, jsonify, render_template_string, request
 from flask_httpauth import HTTPBasicAuth
 
-VERSION = "v30.0"
+VERSION = "v30.1"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("yahoo-car")
@@ -89,6 +89,7 @@ HTML_TEMPLATE = r"""
                 </div>
                 <div class="mt-2 text-center">
                     <span id="statusMsg" class="small">請先勾選品牌</span>
+                    <div id="failDetail" class="small text-danger text-start mt-1" style="display:none; max-height: 120px; overflow-y: auto;"></div>
                 </div>
             </div>
         </div>
@@ -145,6 +146,11 @@ HTML_TEMPLATE = r"""
     const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const api = (path, params) => $.getJSON(path, params);
     const comboKey = (slug, year) => `${slug}|${year}`;
+    function errMsg(e) {
+        const msg = e && e.responseJSON && e.responseJSON.error;
+        const code = e && e.status ? `HTTP ${e.status}` : '連線失敗';
+        return msg ? `${code}：${msg}` : code;
+    }
 
     function setStatus(html) { $('#statusMsg').html(html); }
     function updateProgress(done, total) {
@@ -225,8 +231,10 @@ HTML_TEMPLATE = r"""
     async function run(brandJobs, pageJobs, trimJobs) {
         running = true;
         $('#btnStart, #btnExport, #btnRetry, #btnLoad, #btnSave').prop('disabled', true);
+        $('#failDetail').hide().empty();
         $('.progress').show();
         const newFailed = { brands: [], pages: [], trims: [] };
+        const failDetails = [];
         pageJobs = pageJobs.slice();
         trimJobs = trimJobs.slice();
 
@@ -236,21 +244,24 @@ HTML_TEMPLATE = r"""
             updateProgress(i, brandJobs.length);
             try {
                 const d = await api('/api/brand_models', { slug: job.slug, years: job.years.join(',') });
-                d.pages.forEach(p => pageJobs.push({ url: p.url, brand: job.slug, year: p.year }));
+                d.pages.forEach(p => pageJobs.push({ slug: p.slug, url: p.url, brand: job.slug, year: p.year }));
             } catch (e) {
                 newFailed.brands.push(job);
+                failDetails.push(`品牌 ${job.slug}：${errMsg(e)}`);
             }
         }
 
         let done = 0;
         await pool(pageJobs, async job => {
             try {
-                const d = await api('/api/model_trims', { url: job.url });
-                d.urls.forEach(u => {
-                    if (!seenTrims.has(u)) { seenTrims.add(u); trimJobs.push({ url: u, brand: job.brand, year: job.year }); }
+                const d = await api('/api/model_trims', { slug: job.slug });
+                const list = d.trims || (d.urls || []).map(u => ({ url: u, slug: decodeURIComponent(u.split('/').pop()) }));
+                list.forEach(t => {
+                    if (!seenTrims.has(t.url)) { seenTrims.add(t.url); trimJobs.push({ slug: t.slug, url: t.url, brand: job.brand, year: job.year }); }
                 });
             } catch (e) {
                 newFailed.pages.push(job);
+                failDetails.push(`車系 ${job.slug}：${errMsg(e)}`);
             }
             done++;
             setStatus(`<span class="text-danger">掃描車系 ${done}/${pageJobs.length}...</span>`);
@@ -261,11 +272,12 @@ HTML_TEMPLATE = r"""
         updateProgress(0, trimJobs.length);
         await pool(trimJobs, async job => {
             try {
-                const d = await api('/api/scrape_one', { url: job.url });
+                const d = await api('/api/scrape_one', { slug: job.slug });
                 table.row.add(d).draw(false);
                 unsavedRows.push(d);
             } catch (e) {
                 newFailed.trims.push(job);
+                failDetails.push(`車款 ${job.slug}：${errMsg(e)}`);
             }
             done++;
             setStatus(`<span class="text-primary">抓取規格 ${done}/${trimJobs.length}...</span>`);
@@ -281,18 +293,21 @@ HTML_TEMPLATE = r"""
 
         running = false;
         let saveMsg = '';
-        if ($('#chkAutoSave').is(':checked')) {
-            setStatus('<span class="text-primary">儲存快照...</span>');
-            const res = await saveSnapshot();
-            saveMsg = res ? `，已存成新快照 ${esc(res.id)}` : '，<span class="text-danger">快照儲存失敗（可按「存成快照」重試）</span>';
-        } else if (unsavedRows.length > 0) {
-            saveMsg = '，尚未存檔（可按「存成快照」）';
+        if (unsavedRows.length > 0 || unsavedCombos.size > 0) {
+            if ($('#chkAutoSave').is(':checked')) {
+                setStatus('<span class="text-primary">儲存快照...</span>');
+                const res = await saveSnapshot();
+                saveMsg = res ? `，已存成新快照 ${esc(res.id)}` : '，<span class="text-danger">快照儲存失敗（可按「存成快照」重試）</span>';
+            } else {
+                saveMsg = '，尚未存檔（可按「存成快照」）';
+            }
         }
 
         const failCount = failed.brands.length + failed.pages.length + failed.trims.length;
         const rows = table.rows().count();
         if (failCount > 0) {
-            setStatus(`<span class="text-warning"><strong>完成，但有 ${failCount} 項失敗（可能被 Yahoo 擋），結果不完整</strong></span>${saveMsg}`);
+            setStatus(`<span class="text-warning"><strong>完成，但有 ${failCount} 項失敗，結果不完整</strong></span>${saveMsg}`);
+            $('#failDetail').html(failDetails.map(line => `<div>• ${esc(line)}</div>`).join('')).show();
             $('#btnRetry').show().prop('disabled', false);
         } else {
             $('#btnRetry').hide();
@@ -359,6 +374,7 @@ HTML_TEMPLATE = r"""
             lastForce = force;
             baseId = sid || null;
             $('#btnRetry').hide();
+            $('#failDetail').hide().empty();
             updateSaveButton();
 
             let snap = { rows: [], coverage: [] };
@@ -434,6 +450,7 @@ HTML_TEMPLATE = r"""
                 unsavedCombos = new Set();
                 baseId = sid;
                 $('#btnRetry').hide();
+                $('#failDetail').hide().empty();
                 $('#cacheInfo').text(`已載入快照：${snap.rows.length} 台、${(snap.coverage || []).length} 組品牌年份${snap.incomplete ? '（⚠️此快照標示為不完整）' : ''}`);
                 setStatus('<span class="text-success"><strong>✨ 已載入快照</strong></span>');
                 $('#btnExport').prop('disabled', snap.rows.length === 0);
@@ -540,6 +557,16 @@ def validate_yahoo_url(raw, path_prefix):
     if parsed.scheme != "https" or parsed.netloc != YAHOO_HOST or not parsed.path.startswith(path_prefix):
         return None
     return parsed._replace(fragment="").geturl()
+
+
+def yahoo_url_from_slug(raw_slug, path_prefix):
+    """由單一段車系／車款 slug 組成安全的 Yahoo 網址，避免在 query string 傳 https:// 觸發 WAF 403。"""
+    if not raw_slug or len(raw_slug) > 300:
+        return None
+    seg = raw_slug.strip()
+    if not seg or "/" in seg or "\\" in seg or "?" in seg or "#" in seg or ".." in seg:
+        return None
+    return validate_yahoo_url(YAHOO_BASE + path_prefix + quote(seg, safe="-._~"), path_prefix)
 
 
 # ==========================================
@@ -821,7 +848,11 @@ def plan_model_pages(models, target_years):
         newest = max(listed)
         for year in sorted(target_years, reverse=True):
             if year <= newest:
-                pages.append({"url": "%s/new-cars/model/%s-%d" % (YAHOO_BASE, base, year), "year": year})
+                pages.append({
+                    "slug": "%s-%d" % (unquote(base), year),
+                    "url": "%s/new-cars/model/%s-%d" % (YAHOO_BASE, base, year),
+                    "year": year,
+                })
     return pages
 
 
@@ -861,8 +892,10 @@ def brand_models():
 @app.route("/api/model_trims")
 @auth.login_required
 def model_trims():
-    """第 2 步：讀一個「車系+年份」頁，回傳該車系自己的車款（trim）網址；該年份不存在(404)則回傳空清單。"""
-    url = validate_yahoo_url(request.args.get("url"), "/new-cars/model/")
+    """第 2 步：讀一個「車系+年份」頁，回傳該車系自己的車款（trim）；該年份不存在(404)則回傳空清單。"""
+    url = yahoo_url_from_slug(request.args.get("slug"), "/new-cars/model/")
+    if not url:
+        url = validate_yahoo_url(request.args.get("url"), "/new-cars/model/")
     seg = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) if url else ""
     if not url or not MODEL_YEAR_RE.match(seg):
         return jsonify({"error": "invalid url"}), 400
@@ -871,25 +904,30 @@ def model_trims():
     except FetchError as e:
         return error_response(url, e)
     if resp.status_code == 404:
-        return jsonify({"urls": []})
+        return jsonify({"trims": [], "urls": []})
 
     prefix = "/new-cars/trim/%s-" % seg.lower()   # 車系頁會夾帶別的車系，必須用「車系+年份」前綴過濾
+    trims = []
     urls = []
     for a in BeautifulSoup(resp.text, "html.parser").find_all("a", href=True):
         t_url = validate_yahoo_url(urljoin(YAHOO_BASE, a["href"]), "/new-cars/trim/")
         if not t_url:
             continue
         path = urlparse(t_url).path
-        if unquote(path).lower().startswith(prefix) and YAHOO_BASE + path not in urls:
-            urls.append(YAHOO_BASE + path)
-    return jsonify({"urls": urls})
+        full = YAHOO_BASE + path
+        if unquote(path).lower().startswith(prefix) and full not in urls:
+            urls.append(full)
+            trims.append({"slug": unquote(path.rstrip("/").rsplit("/", 1)[-1]), "url": full})
+    return jsonify({"trims": trims, "urls": urls})
 
 
 @app.route("/api/scrape_one")
 @auth.login_required
 def scrape_one():
     """第 3 步：讀一個車款規格頁。任何失敗都回傳 502，讓前端計入失敗並可重試。"""
-    url = validate_yahoo_url(request.args.get("url"), "/new-cars/trim/")
+    url = yahoo_url_from_slug(request.args.get("slug"), "/new-cars/trim/")
+    if not url:
+        url = validate_yahoo_url(request.args.get("url"), "/new-cars/trim/")
     if not url:
         return jsonify({"error": "invalid url"}), 400
     try:
