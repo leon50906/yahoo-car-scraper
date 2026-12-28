@@ -37,7 +37,7 @@ docker compose up -d --build
 
 ## 不用 Docker 執行
 
-需要 Python 3.9+：
+需要 Python 3.11+（Docker 映像使用 3.14）：
 
 ```bash
 pip install -r requirements.txt
@@ -82,8 +82,6 @@ docker-compose.yml
 .env.example        # 環境變數範本
 data/               # 執行時產生的快照（不進 git）
 ```
-
-`yahoo-car-scraper-backup-20260930/` 為舊版備份。
 
 ## 注意事項
 
